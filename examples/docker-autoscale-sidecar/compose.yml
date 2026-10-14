@@ -1,0 +1,52 @@
+# This example keeps a sidecar container in sync with a Minecraft backend's
+# auto-scaling lifecycle. The sidecar is itzg/mc-backup, which runs while the
+# "vanilla" server is running and is stopped once the server has stopped.
+#
+# mc-backup backs up shortly after it starts (after INITIAL_DELAY) and then
+# every BACKUP_INTERVAL while it runs. Because the sidecar stops with the
+# backend, there is no final backup on shutdown; run `backup now` first if
+# you need one.
+#
+# See the "Scaling sidecar containers together" section in the README.
+services:
+  mc-router:
+    image: itzg/mc-router
+    environment:
+      IN_DOCKER: "true"
+      AUTO_SCALE_UP: "true"
+      AUTO_SCALE_DOWN: "true"
+      AUTO_SCALE_DOWN_AFTER: "2h"
+    ports:
+      - "25565:25565"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  vanilla:
+    image: itzg/minecraft-server
+    environment:
+      EULA: "TRUE"
+      # RCON lets the backup sidecar flush the world before archiving.
+      ENABLE_RCON: "true"
+      RCON_PASSWORD: "change-me"
+    volumes:
+      - ./data:/data
+    labels:
+      mc-router.host: "vanilla.example.com"
+
+  vanilla-backups:
+    image: itzg/mc-backup
+    restart: unless-stopped
+    environment:
+      BACKUP_ON_STARTUP: "true"
+      INITIAL_DELAY: "2m"
+      BACKUP_INTERVAL: "1h"
+      PRUNE_BACKUPS_DAYS: "7"
+      RCON_HOST: vanilla
+      RCON_PASSWORD: "change-me"
+    volumes:
+      - ./data:/data:ro
+      - ./backups:/backups
+    labels:
+      # Run this sidecar while vanilla.example.com is running and stop it
+      # once all of the named backends have stopped.
+      mc-router.auto-scale-with: "vanilla.example.com"

@@ -432,6 +432,7 @@ These are the labels on the containers are scanned for discovery and auto-scalin
 - `mc-router.network`: Specify the network you are using for the router if multiple are present in the container/service. You can either use the network ID, it's full name or an alias. For Docker containers, `-docker-network` sets a default for all containers without this label.
 - `mc-router.auto-scale-up`: Per-container/service override to enable/disable auto scale up for Docker/Swarm. When true (or left unspecified and the global `-auto-scale-up` flag is enabled), mc-router will start the container or scale up the Swarm service when a client connects.
 - `mc-router.auto-scale-down`: Per-container/service override to enable/disable auto scale down for Docker/Swarm. When true (or left unspecified and the global `-auto-scale-down` flag is enabled), mc-router will stop the container or scale down the Swarm service to 0 after it has been idle.
+- `mc-router.auto-scale-with`: Place on a sidecar (Docker) container so it runs while any of the named backends is running and stops once all of them have stopped. The value names one or more backends by any of their `mc-router.host` names, for example `mc-router.auto-scale-with: "vanilla.example.com"`, separated by comma or newline. The sidecar does not need `mc-router.host` and is not routed. See [Scaling sidecar containers together](#scaling-sidecar-containers-together).
 - `mc-router.auto-scale-asleep-motd`: Per-container/service override for MOTD to show when scaled to zero. If empty or not set the host will appear unresponsive.
 - `mc-router.auto-scale-down-after`: Override the idle delay for this container or replicated Swarm service, for example `"1h"` for a vanilla server or `"12h"` for a modded server. Omit the label to inherit `-auto-scale-down-after`. Values must be positive Go durations such as `30s`, `10m`, or `12h`; invalid, empty, zero, or negative values log a warning and inherit the global delay. This setting does not enable auto scale down; use the existing global and per-resource enablement options.
 - `mc-router.auto-scale-loading-motd`: Per-container/service override for MOTD to show while waking up. Supports replacing the `{duration}` token with the remaining Swarm restart delay if the task is waiting to retry. If empty or not set, the global `-auto-scale-loading-motd` value is used.
@@ -464,9 +465,57 @@ Behavior:
 - When no clients remain connected and the idle timer elapses (`-auto-scale-down-after`), mc-router gracefully stops the container.
 - With `-auto-scale-wake-kick-message` set, a login to a stopped or still waking container is answered right away with a disconnect screen showing that message, while the container keeps starting in the background. Without it, the login is held until the container is reachable, which can exceed the Java client's ~30 second timeout. A server woken this way is scheduled to scale down like any other, even if the player never comes back.
 - With `-auto-scale-wake-hold` set as well, such as `3m`, the login of a 1.13 or newer client is held instead and joins the server as soon as it is reachable, without having to join again. A login plugin request on the channel `mc-router:wait` every 10 seconds keeps the client, which shows "Negotiating...", from timing out. Older clients are still disconnected with the wake kick message, and so is a held client when the server is not reachable within the given duration. The wake itself gives up after its own timeout of 60 seconds by default, which ends the hold with the wake kick message, so raise that timeout (for Kubernetes the `mc-router.itzg.me/autoScaleWaitTimeout` annotation, for the scaler webhook `-auto-scale-webhook-wake-timeout`) along with the hold.
+- Containers labeled with `mc-router.auto-scale-with` run while any of the named backends is running and stop once all of them have stopped.
 
 > [!NOTE]
 > Native Swarm service scaling via `-auto-scale-up`/`-auto-scale-down` is supported in both VIP (Virtual IP) and DNSRR (DNS Round-Robin) modes. Bypassing the VIP (by routing directly to the task container IP) is automatically enabled when `replicas == 1` to prevent VIP routing delay. Note that DNSRR mode has not been actively tested.
+
+##### Scaling sidecar containers together
+
+A helper container (a `sidecar`) next to the Minecraft server, such as a backup agent or a tunnel, can follow the backend's lifecycle with the `mc-router.auto-scale-with` label. The value names the backend's `mc-router.host`:
+
+```yaml
+services:
+  router:
+    image: itzg/mc-router
+    environment:
+      IN_DOCKER: "true"
+      AUTO_SCALE_UP: "true"
+      AUTO_SCALE_DOWN: "true"
+      AUTO_SCALE_DOWN_AFTER: "2h"
+    ports:
+      - "25565:25565"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  vanilla:
+    image: itzg/minecraft-server
+    environment:
+      EULA: "TRUE"
+    labels:
+      mc-router.host: "vanilla.example.com"
+
+  backups:
+    image: itzg/mc-backup
+    volumes:
+      - ./data:/data:ro
+      - ./backups:/backups
+    labels:
+      mc-router.auto-scale-with: "vanilla.example.com"
+```
+
+The sidecar is not routed and needs no `mc-router.host`. It runs while any of the named backends is running and stops once all of them have stopped; if it stops or is paused while a backend is still running, it is started or resumed. Because this follows the backends' actual container state rather than only mc-router's own auto-scaling, it also reacts when a backend is started or stopped manually (for example `docker stop vanilla`). If a backend has several host names, naming any one of them is enough (multiple backends are separated by comma or newline). Start/stop is best-effort: failures are logged and do not prevent the backends from scaling.
+
+Each sidecar change logs at info level (`Starting`, `Started`, `Stopping`, or `Stopped sidecar container`) with the same `scalingTarget` and `backendHosts` fields as backend scaling. Failures log a warning with the underlying `error` and a `retryIn` delay, then retry after a backoff (30s, doubling up to 5m); a sidecar that stops shortly after starting is not restarted for at least 30s, preventing a crash loop from retrying on every Docker event. Retries are scheduled automatically and also triggered by later Docker events or a full resync.
+
+Limitations and behavior:
+
+- Docker container discovery only; Docker Swarm services are not covered.
+- The label must name a backend by one of its `mc-router.host` names; the default route cannot be targeted. A named host that mc-router does not currently manage counts as stopped, so a typo or a backend that was never discovered stops the sidecar.
+- The sidecar stops when its backend stops, so there is no final sidecar run on shutdown. With `itzg/mc-backup`, a backup runs after `INITIAL_DELAY` (default 2m) and then every `BACKUP_INTERVAL` while the sidecar is running; run `backup now` before stopping the backend if a final backup is needed.
+- A full resync happens at startup and after a Docker event-stream reconnect, so restarting mc-router can immediately stop a running sidecar whose backend is stopped.
+
+For a complete compose example that runs [`itzg/mc-backup`](https://github.com/itzg/docker-mc-backup) as a sidecar, see [examples/docker-autoscale-sidecar/compose.yml](examples/docker-autoscale-sidecar/compose.yml).
 
 #### Example Docker deployment
 

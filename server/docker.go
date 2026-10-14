@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,7 @@ const (
 	DockerRouterLabelAutoScaleUp               = "mc-router.auto-scale-up"
 	DockerRouterLabelAutoScaleDownAfter        = "mc-router.auto-scale-down-after"
 	DockerRouterLabelAutoScaleDown             = "mc-router.auto-scale-down"
+	DockerRouterLabelAutoScaleWith             = "mc-router.auto-scale-with"
 	DockerRouterLabelAutoScaleAsleepMOTD       = "mc-router.auto-scale-asleep-motd"
 	DockerRouterLabelAutoScaleLoadingMOTD      = "mc-router.auto-scale-loading-motd"
 	DockerRouterLabelAutoScaleWaitTimeout      = "mc-router.auto-scale-wait-timeout"
@@ -41,6 +43,23 @@ const (
 )
 
 const containerIdLen = 12
+
+const (
+	sidecarRetryInitialDelay = 30 * time.Second
+	sidecarRetryMaxDelay     = 5 * time.Minute
+	sidecarRestartWindow     = time.Minute
+)
+
+func sidecarRetryDelay(failures int) time.Duration {
+	delay := sidecarRetryInitialDelay
+	for i := 1; i < failures && delay < sidecarRetryMaxDelay; i++ {
+		delay *= 2
+		if delay > sidecarRetryMaxDelay {
+			delay = sidecarRetryMaxDelay
+		}
+	}
+	return delay
+}
 
 type dockerWatcherConfig struct {
 	autoScaleUp   bool
@@ -95,8 +114,43 @@ type dockerWatcherImpl struct {
 	config       dockerWatcherConfig
 	client       *client.Client
 	containerMap map[string]*routableContainer
-	monitorLock  sync.Mutex
-	routes       IRoutes
+	sidecars     map[string]*dockerSidecar
+
+	// Sidecar sync scheduling, guarded by monitorLock
+	sidecarSyncRunning     bool
+	sidecarSyncDirty       bool
+	sidecarRetryTimer      *time.Timer
+	sidecarRetryAt         time.Time
+	sidecarRetryGeneration int
+
+	monitorLock sync.Mutex
+	routes      IRoutes
+}
+
+// dockerSidecar is a container kept running while any of the backends it names
+// is running, and stopped once all of them have stopped.
+type dockerSidecar struct {
+	containerId string
+	name        string
+	hosts       []string
+	running     bool
+	lastStarted time.Time
+	failures    int
+	retryAfter  time.Time
+}
+
+func (s *dockerSidecar) String() string {
+	if s == nil {
+		return ""
+	}
+	return fmt.Sprintf("dockerSidecar{containerId=%s, name=%s, hosts=%v, running=%t}", shortContainerId(s.containerId), s.name, s.hosts, s.running)
+}
+
+func (s *dockerSidecar) logger() *logrus.Entry {
+	return logrus.WithFields(logrus.Fields{
+		"scalingTarget": NewDockerScalingTarget(s.containerId, s.name),
+		"backendHosts":  s.hosts,
+	})
 }
 
 func (w *dockerWatcherImpl) makeWakerFunc(rc *routableContainer) WakerFunc {
@@ -108,27 +162,11 @@ func (w *dockerWatcherImpl) makeWakerFunc(rc *routableContainer) WakerFunc {
 		if containerId == "" {
 			return "", fmt.Errorf("missing container id for wake")
 		}
-		inspect, err := w.client.ContainerInspect(ctx, containerId)
-		if err != nil {
+		if err := w.ensureContainerRunning(ctx, containerId); err != nil {
 			return "", err
 		}
-		if inspect.State == nil {
-			return "", fmt.Errorf("unable to determine container state")
-		}
-		// If paused, unpause; if not running, start; otherwise no-op
-		if inspect.State.Paused {
-			logrus.WithFields(logrus.Fields{"containerId": containerId}).Debug("Unpausing container for wake")
-			if err := w.client.ContainerUnpause(ctx, containerId); err != nil {
-				return "", err
-			}
-		} else if !inspect.State.Running {
-			logrus.WithFields(logrus.Fields{"containerId": containerId}).Debug("Starting container for wake")
-			if err := w.client.ContainerStart(ctx, containerId, container.StartOptions{}); err != nil {
-				return "", err
-			}
-		}
 
-		inspect, err = w.client.ContainerInspect(ctx, containerId)
+		inspect, err := w.client.ContainerInspect(ctx, containerId)
 		if err != nil {
 			return "", err
 		}
@@ -177,21 +215,328 @@ func (w *dockerWatcherImpl) makeSleeperFunc(rc *routableContainer) SleeperFunc {
 		if containerId == "" {
 			return fmt.Errorf("missing container id for sleep")
 		}
-		inspect, err := w.client.ContainerInspect(ctx, containerId)
-		if err != nil {
-			return err
+		return w.stopContainer(ctx, containerId)
+	}
+}
+
+// ensureContainerRunning starts or unpauses the container if it is not running.
+func (w *dockerWatcherImpl) ensureContainerRunning(ctx context.Context, containerId string) error {
+	inspect, err := w.client.ContainerInspect(ctx, containerId)
+	if err != nil {
+		return err
+	}
+	if inspect.State == nil {
+		return fmt.Errorf("unable to determine container state")
+	}
+	// If paused, unpause; if not running, start; otherwise no-op
+	if inspect.State.Paused {
+		logrus.WithFields(logrus.Fields{"containerId": containerId}).Debug("Unpausing container")
+		return w.client.ContainerUnpause(ctx, containerId)
+	}
+	if !inspect.State.Running {
+		logrus.WithFields(logrus.Fields{"containerId": containerId}).Debug("Starting container")
+		return w.client.ContainerStart(ctx, containerId, container.StartOptions{})
+	}
+	return nil
+}
+
+// stopContainer gracefully stops the container if it is running.
+func (w *dockerWatcherImpl) stopContainer(ctx context.Context, containerId string) error {
+	inspect, err := w.client.ContainerInspect(ctx, containerId)
+	if err != nil {
+		return err
+	}
+	if inspect.State != nil && inspect.State.Running {
+		// Graceful stop with 60s timeout
+		timeout := 60
+		logrus.WithFields(logrus.Fields{"containerId": containerId}).Debug("Stopping container")
+		return w.client.ContainerStop(ctx, containerId, container.StopOptions{Timeout: &timeout})
+	}
+	return nil
+}
+
+// reconcileSidecarsLocked returns the IDs of the sidecars whose running state
+// no longer matches the desired one and that are not waiting to retry. Caller
+// must hold monitorLock.
+func (w *dockerWatcherImpl) reconcileSidecarsLocked() (starts, stops []string) {
+	now := time.Now()
+	for containerId, sidecar := range w.sidecars {
+		running := w.anyBackendRunningLocked(sidecar.hosts)
+		if running == sidecar.running || now.Before(sidecar.retryAfter) {
+			continue
 		}
-		if inspect.State != nil && inspect.State.Running {
-			// Graceful stop with 60s timeout
-			timeout := 60
-			logrus.WithFields(logrus.Fields{"containerId": containerId}).Debug("Stopping container for sleep")
-			if err := w.client.ContainerStop(ctx, containerId, container.StopOptions{Timeout: &timeout}); err != nil {
-				return err
+		if running {
+			starts = append(starts, containerId)
+		} else {
+			stops = append(stops, containerId)
+		}
+	}
+	slices.Sort(starts)
+	slices.Sort(stops)
+	return
+}
+
+// anyBackendRunningLocked reports whether any backend named by hosts is
+// currently running. Caller must hold monitorLock.
+func (w *dockerWatcherImpl) anyBackendRunningLocked(hosts []string) bool {
+	for _, host := range hosts {
+		if rc, ok := w.containerMap[host]; ok && rc.running {
+			return true
+		}
+	}
+	return false
+}
+
+// sidecarsNeedSyncLocked reports whether any sidecar is out of its desired
+// state and ready to be synced. Caller must hold monitorLock.
+func (w *dockerWatcherImpl) sidecarsNeedSyncLocked() bool {
+	now := time.Now()
+	for _, sidecar := range w.sidecars {
+		if w.anyBackendRunningLocked(sidecar.hosts) != sidecar.running && !now.Before(sidecar.retryAfter) {
+			return true
+		}
+	}
+	return false
+}
+
+// nextSidecarRetryLocked returns the earliest time a sidecar in backoff should
+// be retried, or the zero time when none is waiting. Caller must hold
+// monitorLock.
+func (w *dockerWatcherImpl) nextSidecarRetryLocked(now time.Time) time.Time {
+	var next time.Time
+	for _, sidecar := range w.sidecars {
+		if w.anyBackendRunningLocked(sidecar.hosts) == sidecar.running || !sidecar.retryAfter.After(now) {
+			continue
+		}
+		if next.IsZero() || sidecar.retryAfter.Before(next) {
+			next = sidecar.retryAfter
+		}
+	}
+	return next
+}
+
+// performSidecarChanges starts and stops the given sidecars. It is best-effort:
+// failures are logged and never affect the backend's own scaling. Each change is
+// re-checked, since a reconciliation is only a snapshot and its sidecar may have
+// been unregistered or changed meanwhile.
+func (w *dockerWatcherImpl) performSidecarChanges(ctx context.Context, starts, stops []string) {
+	for _, containerId := range starts {
+		sidecar, ok := w.pendingSidecar(containerId, true)
+		if !ok {
+			continue
+		}
+		logger := sidecar.logger()
+		logger.Info("Starting sidecar container")
+		if err := w.ensureContainerRunning(ctx, containerId); err != nil {
+			delay := w.recordSidecarFailure(containerId)
+			logger.WithField("retryIn", delay).WithError(err).Warn("Failed to start sidecar container")
+			continue
+		}
+		w.setSidecarRunning(containerId, true)
+		logger.Info("Started sidecar container")
+	}
+	for _, containerId := range stops {
+		sidecar, ok := w.pendingSidecar(containerId, false)
+		if !ok {
+			continue
+		}
+		logger := sidecar.logger()
+		logger.Info("Stopping sidecar container")
+		if err := w.stopContainer(ctx, containerId); err != nil {
+			delay := w.recordSidecarFailure(containerId)
+			logger.WithField("retryIn", delay).WithError(err).Warn("Failed to stop sidecar container")
+			continue
+		}
+		w.setSidecarRunning(containerId, false)
+		logger.Info("Stopped sidecar container")
+	}
+}
+
+// pendingSidecar returns the current registration of a sidecar if it still
+// needs the requested state. Caller must not hold monitorLock.
+func (w *dockerWatcherImpl) pendingSidecar(containerId string, desiredRunning bool) (dockerSidecar, bool) {
+	w.monitorLock.Lock()
+	defer w.monitorLock.Unlock()
+
+	sidecar, ok := w.sidecars[containerId]
+	if !ok || sidecar.running == desiredRunning ||
+		time.Now().Before(sidecar.retryAfter) ||
+		w.anyBackendRunningLocked(sidecar.hosts) != desiredRunning {
+		return dockerSidecar{}, false
+	}
+	return *sidecar, true
+}
+
+// setSidecarRunning records the state reached by a change so the next
+// reconciliation does not repeat it.
+func (w *dockerWatcherImpl) setSidecarRunning(containerId string, running bool) {
+	w.monitorLock.Lock()
+	defer w.monitorLock.Unlock()
+	if sidecar, ok := w.sidecars[containerId]; ok {
+		sidecar.running = running
+		if running {
+			sidecar.lastStarted = time.Now()
+		}
+		sidecar.failures = 0
+		sidecar.retryAfter = time.Time{}
+	}
+}
+
+// recordSidecarFailure delays the next attempt for a sidecar so a failing or
+// crash-looping sidecar cannot be retried on every Docker event.
+func (w *dockerWatcherImpl) recordSidecarFailure(containerId string) time.Duration {
+	w.monitorLock.Lock()
+	defer w.monitorLock.Unlock()
+	sidecar, ok := w.sidecars[containerId]
+	if !ok {
+		return 0
+	}
+	sidecar.failures++
+	delay := sidecarRetryDelay(sidecar.failures)
+	sidecar.retryAfter = time.Now().Add(delay)
+	return delay
+}
+
+// scheduleSidecarSync starts a background sidecar sync if one is needed, marks
+// the running one as dirty, or arranges a retry for sidecars in backoff.
+func (w *dockerWatcherImpl) scheduleSidecarSync(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	w.monitorLock.Lock()
+	if w.sidecarSyncRunning {
+		w.sidecarSyncDirty = true
+		w.monitorLock.Unlock()
+		return
+	}
+	now := time.Now()
+	if w.sidecarsNeedSyncLocked() {
+		w.sidecarSyncRunning = true
+		w.monitorLock.Unlock()
+		go w.runSidecarSync(ctx)
+		return
+	}
+	next := w.nextSidecarRetryLocked(now)
+	if next.IsZero() {
+		w.monitorLock.Unlock()
+		return
+	}
+	if w.sidecarRetryTimer != nil {
+		if !w.sidecarRetryAt.After(next) {
+			w.monitorLock.Unlock()
+			return
+		}
+		w.sidecarRetryTimer.Stop()
+	}
+	w.sidecarRetryGeneration++
+	generation := w.sidecarRetryGeneration
+	w.sidecarRetryAt = next
+	w.sidecarRetryTimer = time.AfterFunc(time.Until(next), func() {
+		w.monitorLock.Lock()
+		if w.sidecarRetryGeneration != generation {
+			w.monitorLock.Unlock()
+			return
+		}
+		w.sidecarRetryTimer = nil
+		w.sidecarRetryAt = time.Time{}
+		w.monitorLock.Unlock()
+		w.scheduleSidecarSync(ctx)
+	})
+	w.monitorLock.Unlock()
+}
+
+// runSidecarSync applies sidecar changes until no further sync was requested
+// meanwhile. Only one of these runs at a time.
+func (w *dockerWatcherImpl) runSidecarSync(ctx context.Context) {
+	for {
+		w.monitorLock.Lock()
+		starts, stops := w.reconcileSidecarsLocked()
+		w.monitorLock.Unlock()
+
+		w.performSidecarChanges(ctx, starts, stops)
+
+		w.monitorLock.Lock()
+		if !w.sidecarSyncDirty {
+			w.sidecarSyncRunning = false
+			w.monitorLock.Unlock()
+			// Arm a retry timer, if a sidecar failed during this pass.
+			w.scheduleSidecarSync(ctx)
+			return
+		}
+		w.sidecarSyncDirty = false
+		w.monitorLock.Unlock()
+	}
+}
+
+// setContainerSidecarLocked records or clears the sidecar registration for a
+// single container. Caller must hold monitorLock.
+func (w *dockerWatcherImpl) setContainerSidecarLocked(containerId string, sidecar *dockerSidecar) {
+	existing, tracked := w.sidecars[containerId]
+	if sidecar == nil || len(sidecar.hosts) == 0 {
+		if !tracked {
+			return
+		}
+		delete(w.sidecars, containerId)
+		logrus.WithField("sidecar", existing).Debug("DELETE")
+		return
+	}
+	if tracked {
+		wasRunning := existing.running
+		nameChanged := existing.name != sidecar.name
+		hostsChanged := !slices.Equal(existing.hosts, sidecar.hosts)
+
+		existing.running = sidecar.running
+		existing.name = sidecar.name
+		existing.hosts = sidecar.hosts
+
+		desiredRunning := w.anyBackendRunningLocked(sidecar.hosts)
+		if hostsChanged || desiredRunning == sidecar.running {
+			existing.failures = 0
+			existing.retryAfter = time.Time{}
+		} else if wasRunning && !sidecar.running {
+			// A sidecar stopped shortly after we started it is probably in a
+			// crash loop. Back off before starting it again.
+			if !existing.lastStarted.IsZero() && time.Since(existing.lastStarted) < sidecarRestartWindow {
+				existing.failures++
+				existing.retryAfter = time.Now().Add(sidecarRetryDelay(existing.failures))
+			} else {
+				existing.failures = 0
+				existing.retryAfter = time.Time{}
 			}
 		}
-		// Route table updates via Docker `die`/`stop`/`network disconnect` events.
-		return nil
+
+		if nameChanged || hostsChanged {
+			logrus.WithField("sidecar", existing).Debug("UPDATE")
+		}
+		return
 	}
+	w.sidecars[containerId] = sidecar
+	logrus.WithField("sidecar", sidecar).Debug("ADD")
+}
+
+// replaceSidecarsLocked replaces the tracked sidecar set from a full listing.
+// Registrations and retry state of containers whose inspect failed are kept.
+// Caller must hold monitorLock.
+func (w *dockerWatcherImpl) replaceSidecarsLocked(sidecars []*dockerSidecar, failed map[string]bool) {
+	next := make(map[string]*dockerSidecar, len(sidecars))
+	for _, sc := range sidecars {
+		if sc == nil || len(sc.hosts) == 0 {
+			continue
+		}
+		if existing, ok := w.sidecars[sc.containerId]; ok {
+			sc.lastStarted = existing.lastStarted
+			sc.failures = existing.failures
+			sc.retryAfter = existing.retryAfter
+		}
+		next[sc.containerId] = sc
+	}
+	for containerId := range failed {
+		if existing, ok := w.sidecars[containerId]; ok {
+			next[containerId] = existing
+		}
+	}
+	w.sidecars = next
 }
 
 // monitorContainers does a full re-list of Docker containers and reconciles
@@ -199,13 +544,23 @@ func (w *dockerWatcherImpl) makeSleeperFunc(rc *routableContainer) SleeperFunc {
 // resync after the event stream reconnects (to catch any events missed
 // during disconnect).
 func (w *dockerWatcherImpl) monitorContainers(ctx context.Context) error {
+	if err := w.resyncContainers(ctx); err != nil {
+		logrus.WithError(err).Error("Docker failed to list containers")
+		return err
+	}
+
+	w.scheduleSidecarSync(ctx)
+	return nil
+}
+
+// resyncContainers applies a full listing while holding monitorLock.
+func (w *dockerWatcherImpl) resyncContainers(ctx context.Context) error {
 	w.monitorLock.Lock()
 	defer w.monitorLock.Unlock()
 
 	logrus.Trace("Listing Docker containers")
-	containers, err := w.listContainers(ctx)
+	containers, sidecars, failed, err := w.listContainers(ctx)
 	if err != nil {
-		logrus.WithError(err).Error("Docker failed to list containers")
 		return err
 	}
 
@@ -214,12 +569,25 @@ func (w *dockerWatcherImpl) monitorContainers(ctx context.Context) error {
 		byID[rc.containerId] = append(byID[rc.containerId], rc)
 	}
 
+	// Keep the previous routes for containers that could not be inspected, so
+	// a transient daemon error does not look like the backend stopped.
+	for containerId := range failed {
+		for _, rc := range w.containerMap {
+			if rc.containerId == containerId {
+				byID[containerId] = append(byID[containerId], rc)
+			}
+		}
+	}
+
 	for id, desired := range byID {
 		w.applyContainerRoutesLocked(id, desired)
 	}
 
 	// Remove entries whose container is no longer present at all
 	for name, rc := range w.containerMap {
+		if failed[rc.containerId] {
+			continue
+		}
 		if _, present := byID[rc.containerId]; present {
 			continue
 		}
@@ -231,6 +599,8 @@ func (w *dockerWatcherImpl) monitorContainers(ctx context.Context) error {
 		}
 		logrus.WithField("routableContainer", rc).Debug("DELETE")
 	}
+
+	w.replaceSidecarsLocked(sidecars, failed)
 	return nil
 }
 
@@ -247,20 +617,31 @@ func (w *dockerWatcherImpl) applyEvent(ctx context.Context, ev events.Message) e
 	}
 
 	var desired []*routableContainer
+	var sidecar *dockerSidecar
 	if !(ev.Type == events.ContainerEventType && ev.Action == events.ActionDestroy) {
-		got, err := w.containersForID(ctx, containerId)
+		got, sc, err := w.containersForID(ctx, containerId)
 		if err != nil {
 			return err
 		}
 		desired = got
+		sidecar = sc
 	}
 
+	w.applyContainerEvent(containerId, ev, desired, sidecar)
+	w.scheduleSidecarSync(ctx)
+	return nil
+}
+
+// applyContainerEvent applies a single event's route and sidecar updates under
+// monitorLock.
+func (w *dockerWatcherImpl) applyContainerEvent(containerId string, ev events.Message, desired []*routableContainer, sidecar *dockerSidecar) {
 	w.monitorLock.Lock()
 	defer w.monitorLock.Unlock()
 
-	// Only trace events that affect a routed container — either one we already
-	// track or one becoming routable now. Filters out unrelated daemon noise.
-	relevant := len(desired) > 0
+	// Only trace events that affect a tracked container — a routed one or a
+	// sidecar. Filters out unrelated daemon noise.
+	_, trackedSidecar := w.sidecars[containerId]
+	relevant := len(desired) > 0 || sidecar != nil || trackedSidecar
 	if !relevant {
 		for _, rc := range w.containerMap {
 			if rc.containerId == containerId {
@@ -274,22 +655,29 @@ func (w *dockerWatcherImpl) applyEvent(ctx context.Context, ev events.Message) e
 	}
 
 	w.applyContainerRoutesLocked(containerId, desired)
-	return nil
+	w.setContainerSidecarLocked(containerId, sidecar)
 }
 
-// containersForID inspects a single container and returns the routableContainers
-// it should produce. Returns nil if the container is gone or not routable.
-func (w *dockerWatcherImpl) containersForID(ctx context.Context, containerId string) ([]*routableContainer, error) {
+// containersForID inspects a single container and returns its routableContainers
+// and sidecar. Returns nil if the container is gone or not relevant.
+func (w *dockerWatcherImpl) containersForID(ctx context.Context, containerId string) ([]*routableContainer, *dockerSidecar, error) {
 	inspect, err := w.client.ContainerInspect(ctx, containerId)
 	if err != nil {
 		if cerrdefs.IsNotFound(err) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	data, ok := w.parseContainerData(&inspect)
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
+	}
+
+	sidecar := w.sidecarFor(containerId, data)
+
+	// sidecar-only containers are not routed
+	if len(data.hosts) == 0 {
+		return nil, sidecar, nil
 	}
 	endpoint := ""
 	if !data.notRunning {
@@ -303,7 +691,21 @@ func (w *dockerWatcherImpl) containersForID(ctx context.Context, containerId str
 	if data.def != nil && *data.def {
 		result = append(result, newRoutableContainer(endpoint, "", containerId, data, scalingTarget))
 	}
-	return result, nil
+	return result, sidecar, nil
+}
+
+// sidecarFor returns the sidecar registration for a container, or nil.
+func (w *dockerWatcherImpl) sidecarFor(containerId string, data parsedDockerContainerData) *dockerSidecar {
+	if len(data.autoScaleWith) == 0 {
+		return nil
+	}
+	return &dockerSidecar{
+		containerId: containerId,
+		name:        data.name,
+		hosts:       data.autoScaleWith,
+		// A paused container is not active, so it is resumed like a stopped one.
+		running: data.running && !data.paused,
+	}
 }
 
 // applyContainerRoutesLocked reconciles the routes for a single containerId
@@ -353,6 +755,9 @@ func (w *dockerWatcherImpl) applyContainerRoutesLocked(containerId string, desir
 			continue
 		}
 		if oldRs.Equal(rs) {
+			// Running is runtime state used by sidecar reconciliation, so keep
+			// it current even when the route itself needs no update.
+			oldRs.running = rs.running
 			continue
 		}
 		w.containerMap[rs.externalName] = rs
@@ -382,6 +787,7 @@ func (w *dockerWatcherImpl) Start(ctx context.Context) error {
 		return err
 	}
 	w.containerMap = map[string]*routableContainer{}
+	w.sidecars = map[string]*dockerSidecar{}
 
 	logrus.Trace("Performing initial listing of Docker containers")
 	if err := w.monitorContainers(ctx); err != nil {
@@ -470,22 +876,36 @@ func (w *dockerWatcherImpl) streamEvents(ctx context.Context) {
 	}
 }
 
-func (w *dockerWatcherImpl) listContainers(ctx context.Context) ([]*routableContainer, error) {
+func (w *dockerWatcherImpl) listContainers(ctx context.Context) ([]*routableContainer, []*dockerSidecar, map[string]bool, error) {
 	containers, err := w.client.ContainerList(ctx, container.ListOptions{All: true})
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	var result []*routableContainer
+	var sidecars []*dockerSidecar
+	failed := map[string]bool{}
 	for _, c := range containers {
 		containerId := c.ID
 		inspect, err := w.client.ContainerInspect(ctx, containerId)
 		if err != nil {
+			if cerrdefs.IsNotFound(err) {
+				continue
+			}
 			logrus.WithFields(logrus.Fields{"containerId": containerId}).WithError(err).Error("Failed to inspect Docker container")
+			failed[containerId] = true
 			continue
 		}
 		data, ok := w.parseContainerData(&inspect)
 		if !ok {
+			continue
+		}
+
+		if sidecar := w.sidecarFor(containerId, data); sidecar != nil {
+			sidecars = append(sidecars, sidecar)
+		}
+
+		if len(data.hosts) == 0 {
 			continue
 		}
 
@@ -506,7 +926,7 @@ func (w *dockerWatcherImpl) listContainers(ctx context.Context) ([]*routableCont
 		}
 	}
 
-	return result, nil
+	return result, sidecars, failed, nil
 }
 
 func newRoutableContainer(endpoint string, host string, containerId string, data parsedDockerContainerData, target *DockerScalingTarget) *routableContainer {
@@ -527,6 +947,7 @@ func newRoutableContainer(endpoint string, host string, containerId string, data
 		autoScaleLoadingMOTD: data.autoScaleLoadingMOTD,
 		proxyProtocol:        data.proxyProtocol,
 		scalingTarget:        target,
+		running:              data.running,
 	}
 }
 
@@ -540,10 +961,13 @@ type parsedDockerContainerData struct {
 	autoScaleDown        bool
 	autoScaleDownAfter   *time.Duration
 	autoScaleUp          bool
+	autoScaleWith        []string
 	autoScaleAsleepMOTD  string
 	autoScaleLoadingMOTD string
 	proxyProtocol        *bool
 	notRunning           bool
+	running              bool
+	paused               bool
 }
 
 func dockerEndpointIP(endpoint *network.EndpointSettings) string {
@@ -564,6 +988,8 @@ func (w *dockerWatcherImpl) parseContainerData(container *container.InspectRespo
 	data.autoScaleUp = w.config.autoScaleUp
 	data.autoScaleDown = w.config.autoScaleDown
 	data.name = container.Name
+	data.running = container.State != nil && container.State.Running
+	data.paused = container.State != nil && container.State.Paused
 	for key, value := range container.Config.Labels {
 		if key == DockerRouterLabelHost {
 			if data.hosts != nil {
@@ -572,6 +998,9 @@ func (w *dockerWatcherImpl) parseContainerData(container *container.InspectRespo
 				return
 			}
 			data.hosts = SplitExternalHosts(value)
+			for i, host := range data.hosts {
+				data.hosts[i] = strings.ToLower(host)
+			}
 		}
 
 		if key == DockerRouterLabelPort {
@@ -658,6 +1087,13 @@ func (w *dockerWatcherImpl) parseContainerData(container *container.InspectRespo
 				data.autoScaleDownAfter = &duration
 			}
 		}
+		if key == DockerRouterLabelAutoScaleWith {
+			hosts := SplitExternalHosts(value)
+			for i, host := range hosts {
+				hosts[i] = strings.ToLower(host)
+			}
+			data.autoScaleWith = hosts
+		}
 		if key == DockerRouterLabelAutoScaleAsleepMOTD {
 			data.autoScaleAsleepMOTD = value
 		}
@@ -667,7 +1103,13 @@ func (w *dockerWatcherImpl) parseContainerData(container *container.InspectRespo
 	}
 
 	// probably not minecraft related
+	if len(data.hosts) == 0 && len(data.autoScaleWith) == 0 {
+		return
+	}
+
+	// sidecar-only containers need no endpoint or network resolution
 	if len(data.hosts) == 0 {
+		ok = true
 		return
 	}
 
@@ -749,6 +1191,7 @@ type routableContainer struct {
 	autoScaleLoadingMOTD string
 	proxyProtocol        *bool
 	scalingTarget        *DockerScalingTarget
+	running              bool
 }
 
 // Equal compares the discovered settings that determine whether a route needs updating.
@@ -769,8 +1212,8 @@ func (r *routableContainer) Equal(other *routableContainer) bool {
 }
 
 func (r *routableContainer) String() string {
-	return fmt.Sprintf("routableContainer{externalName=%s, endpoint=%s, id=%s, autoScaleUp=%t, autoScaleDown=%t, autoScaleAsleepMOTD=%s, autoScaleLoadingMOTD=%s, scalingTarget=%v}",
-		r.externalName, r.containerEndpoint, shortContainerId(r.containerId), r.autoScaleUp, r.autoScaleDown, r.autoScaleAsleepMOTD, r.autoScaleLoadingMOTD, r.scalingTarget)
+	return fmt.Sprintf("routableContainer{externalName=%s, endpoint=%s, id=%s, autoScaleUp=%t, autoScaleDown=%t, autoScaleAsleepMOTD=%s, autoScaleLoadingMOTD=%s, scalingTarget=%v, running=%t}",
+		r.externalName, r.containerEndpoint, shortContainerId(r.containerId), r.autoScaleUp, r.autoScaleDown, r.autoScaleAsleepMOTD, r.autoScaleLoadingMOTD, r.scalingTarget, r.running)
 }
 
 func shortContainerId(containerId string) string {

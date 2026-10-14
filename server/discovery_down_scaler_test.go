@@ -139,7 +139,7 @@ func TestDockerDiscoveryScaleDownDelay(t *testing.T) {
 					require.NoError(t, err)
 					defer cli.Close()
 					watcher.client = cli
-					desired, err := watcher.containersForID(t.Context(), "container")
+					desired, _, err := watcher.containersForID(t.Context(), "container")
 					require.NoError(t, err)
 					require.Len(t, desired, map[bool]int{false: 1, true: 2}[defaultRoute])
 					watcher.applyContainerRoutesLocked("container", desired)
